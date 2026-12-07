@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Redis version (e.g. 8.12.1)"
+        description: "Redis version tag on Docker Hub (e.g. 8.12.1)"
         required: true
         default: "8.12.1"
   push:
@@ -16,12 +16,11 @@ permissions:
   contents: write
 
 env:
-  # Gitee 目标仓库（附件同步用），令牌来自仓库 Secret GITEE_TOKEN
   GITEE_OWNER: mfdyyge-zl
   GITEE_REPO: redis-full
 
 jobs:
-  build:
+  package:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -35,64 +34,67 @@ jobs:
             echo "ver=8.12.1" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install build deps
+      - name: Pull official image
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential tcl pkg-config libssl-dev wget git cmake python3 unzip
+          set -e
+          docker pull "redis:${{ steps.v.outputs.ver }}"
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "redis:${{ steps.v.outputs.ver }}")
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "$DIGEST"
 
-      - name: Download redis source
+      - name: Verify full modules
+        run: |
+          set -e
+          docker run -d --rm --name probe "redis:${{ steps.v.outputs.ver }}"
+          sleep 4
+          docker exec probe redis-cli MODULE LIST | tee modules_raw.txt
+          for m in search json timeseries bf; do
+            grep -qi "name $m" modules_raw.txt || { echo "::error::模块 $m 缺失，这不是全功能镜像"; exit 1; }
+          done
+
+      - name: Extract binaries and modules
+        run: |
+          set -e
+          mkdir -p dist/pkg/bin dist/pkg/modules
+          docker cp probe:/usr/local/bin/redis-server dist/pkg/bin/
+          docker cp probe:/usr/local/bin/redis-cli dist/pkg/bin/ || true
+          docker cp probe:/usr/local/bin/redis-sentinel dist/pkg/bin/ || true
+          docker cp probe:/usr/local/bin/redis-benchmark dist/pkg/bin/ || true
+          docker cp probe:/usr/local/lib/redis/modules/. dist/pkg/modules/
+          ls -l dist/pkg/modules | tee dist/modules.txt
+          cp modules_raw.txt dist/
+
+      - name: Package
         run: |
           set -e
           VER='${{ steps.v.outputs.ver }}'
-          wget -q "https://download.redis.io/releases/redis-${VER}.tar.gz"
-          wget -q "https://download.redis.io/releases/redis-${VER}.tar.gz.sha256" || true
-          tar xzf "redis-${VER}.tar.gz"
-          echo "src=redis-${VER}" >> "$GITHUB_ENV"
-
-      - name: Build with modules (fallback to core)
-        run: |
-          set -o pipefail
-          cd "$src"
-          export BUILD_TLS=yes
-          if make -j"$(nproc)" BUILD_WITH_MODULES=yes 2>&1 | tail -n 200; then
-            echo "MODULES=yes" >> "$GITHUB_ENV"
-          else
-            echo "::warning::full-module build failed, falling back to core build"
-            make distclean >/dev/null 2>&1 || true
-            make -j"$(nproc)"
-            echo "MODULES=no" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install and package
-        run: |
-          set -e
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cd "$src"
-          rm -rf out && make install PREFIX="$PWD/out"
-          # 记录模块清单（便于核对是否有 search/json/timeseries/bloom）
-          if [ -d out/lib/redis/modules ]; then
-            ls -l out/lib/redis/modules > "$GITHUB_WORKSPACE/dist/modules.txt"
-          else
-            echo "no module dir in install prefix" > "$GITHUB_WORKSPACE/dist/modules.txt"
-          fi
-          cp COPYING "$GITHUB_WORKSPACE/dist/" 2>/dev/null || true
-          cd out
-          TAR="redis-${{ steps.v.outputs.ver }}-linux-x64-${{ env.MODULES == 'yes' && 'modules' || 'core' }}.tar.gz"
-          tar czf "$GITHUB_WORKSPACE/dist/$TAR" .
-          cd "$GITHUB_WORKSPACE/dist"
+          cd dist
+          cp "$GITHUB_WORKSPACE/README.md" .
+          cat > Dockerfile <<EOF
+          # 用法: docker build -t redis-full . && docker run -p 6391:6379 redis-full
+          FROM ${DIGEST}
+          COPY pkg/bin/ /usr/local/bin/
+          COPY pkg/modules/ /usr/local/lib/redis/modules/
+          EOF
+          tar czf "redis-${VER}-linux-x64-full.tar.gz" pkg Dockerfile modules.txt modules_raw.txt README.md
           sha256sum ./*.tar.gz > SHA256SUMS
-          # Gitee 单附件 100MB 上限，超出则按 90MB 分卷
           for f in *.tar.gz; do
             size=$(stat -c%s "$f")
-            if [ "$size" -gt 95000000 ]; then
-              split -b 90M -d -a 2 "$f" "$f.part"
-              rm -f "$f"
-            fi
+            if [ "$size" -gt 95000000 ]; then split -b 90M -d -a 2 "$f" "$f.part"; rm -f "$f"; fi
           done
           ls -l
 
-      - name: Upload GitHub artifacts
-        uses: actions/upload-artifact@v4
+      - name: Sanity test packaged module loading
+        run: |
+          set -e
+          docker run -d --name verify -p 6399:6379 -v "$GITHUB_WORKSPACE/dist/pkg:/pkg" redis:${{ steps.v.outputs.ver }} \
+            /pkg/bin/redis-server --loadmodule /pkg/modules/redisearch.so --save ''
+          sleep 5
+          docker exec verify redis-cli FT.CREATE idx ON HASH PREFIX 1 doc: SCHEMA title TEXT
+          docker exec verify redis-cli FT._LIST
+          docker rm -f verify
+
+      - uses: actions/upload-artifact@v4
         with:
           name: redis-full-dist
           path: dist/*
@@ -101,37 +103,39 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.v.outputs.ver }}-full
-          name: "Redis ${{ steps.v.outputs.ver }} (linux-x64, modules=${{ env.MODULES }})"
+          name: "Redis ${{ steps.v.outputs.ver }} full (search/json/timeseries/bloom)"
           body: |
-            自建构建：Redis ${{ steps.v.outputs.ver }} for linux-x64
-            - 模块状态：**${{ env.MODULES }}**（yes = Search/JSON/TimeSeries/Bloom 已编入）
-            - 构建环境：ubuntu-22.04，glibc 2.35，BUILD_TLS=yes
-            - 模块清单见 `modules.txt`，校验见 `SHA256SUMS`
-            - Windows 使用方式：Docker Desktop 加载镜像或挂载本包到 redis 容器（见仓库 README）
+            全模块 Redis ${{ steps.v.outputs.ver }}（linux-x64），取自官方镜像 `${{ env.DIGEST }}`，已实测 `FT.CREATE` 可用。
+
+            - 包内容：`pkg/bin`（redis-server/cli/benchmark）、`pkg/modules`（redisearch/json/timeseries/bloom）、`Dockerfile`
+            - 用法：解包后 `docker build -t redis-full . && docker run -d -p 6391:6379 redis-full`
+            - 校验：`SHA256SUMS`
           files: dist/*
 
       - name: Sync release to Gitee
+        if: always()
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -e
-          if [ -z "$GITEE_TOKEN" ]; then echo "::warning::GITEE_TOKEN 未配置，跳过 Gitee 同步"; exit 0; fi
+          if [ -z "$GITEE_TOKEN" ]; then echo "::warning::GITEE_TOKEN 未配置，跳过"; exit 0; fi
           VER='${{ steps.v.outputs.ver }}'
           TAG="${VER}-full"
-          DESC=$(printf 'Redis %s linux-x64 自建构建（modules=%s）。产物含二进制包、模块清单、SHA256SUMS。' "$VER" "$MODULES")
           RESP=$(curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
             --data-urlencode "access_token=${GITEE_TOKEN}" \
             --data-urlencode "tag_name=${TAG}" \
-            --data-urlencode "name=Redis ${VER} linux-x64 modules=${MODULES}" \
-            --data-urlencode "body=${DESC}" \
+            --data-urlencode "name=Redis ${VER} full" \
+            --data-urlencode "body=全模块 Redis ${VER} linux-x64，含 search/json/timeseries/bloom，来源 ${DIGEST}" \
             --data-urlencode "target_commitish=main")
-          echo "$RESP" | head -c 500
+          echo "$RESP" | head -c 300
           ID=$(printf '%s' "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
-          if [ -z "$ID" ]; then echo "::error::Gitee 创建发行版失败"; exit 1; fi
+          if [ -z "$ID" ]; then echo "::warning::Gitee 发行版创建失败（可能已存在同 tag），改用已有发行版查询"; 
+            ID=$(curl -s "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))"); fi
+          [ -z "$ID" ] && { echo "::error::无法取得 Gitee 发行版 id"; exit 1; }
           for f in dist/*; do
             [ -f "$f" ] || continue
             echo "upload $f"
             curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" | head -c 300
+              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" | head -c 200
             echo
           done
