@@ -1,0 +1,137 @@
+name: build-redis-full
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Redis version (e.g. 8.12.1)"
+        required: true
+        default: "8.12.1"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+env:
+  # Gitee 目标仓库（附件同步用），令牌来自仓库 Secret GITEE_TOKEN
+  GITEE_OWNER: mfdyyge-zl
+  GITEE_REPO: redis-full
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: v
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "ver=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ver=8.12.1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential tcl pkg-config libssl-dev wget git cmake python3 unzip
+
+      - name: Download redis source
+        run: |
+          set -e
+          VER='${{ steps.v.outputs.ver }}'
+          wget -q "https://download.redis.io/releases/redis-${VER}.tar.gz"
+          wget -q "https://download.redis.io/releases/redis-${VER}.tar.gz.sha256" || true
+          tar xzf "redis-${VER}.tar.gz"
+          echo "src=redis-${VER}" >> "$GITHUB_ENV"
+
+      - name: Build with modules (fallback to core)
+        run: |
+          set -o pipefail
+          cd "$src"
+          export BUILD_TLS=yes
+          if make -j"$(nproc)" BUILD_WITH_MODULES=yes 2>&1 | tail -n 200; then
+            echo "MODULES=yes" >> "$GITHUB_ENV"
+          else
+            echo "::warning::full-module build failed, falling back to core build"
+            make distclean >/dev/null 2>&1 || true
+            make -j"$(nproc)"
+            echo "MODULES=no" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install and package
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd "$src"
+          rm -rf out && make install PREFIX="$PWD/out"
+          # 记录模块清单（便于核对是否有 search/json/timeseries/bloom）
+          if [ -d out/lib/redis/modules ]; then
+            ls -l out/lib/redis/modules > "$GITHUB_WORKSPACE/dist/modules.txt"
+          else
+            echo "no module dir in install prefix" > "$GITHUB_WORKSPACE/dist/modules.txt"
+          fi
+          cp COPYING "$GITHUB_WORKSPACE/dist/" 2>/dev/null || true
+          cd out
+          TAR="redis-${{ steps.v.outputs.ver }}-linux-x64-${{ env.MODULES == 'yes' && 'modules' || 'core' }}.tar.gz"
+          tar czf "$GITHUB_WORKSPACE/dist/$TAR" .
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum ./*.tar.gz > SHA256SUMS
+          # Gitee 单附件 100MB 上限，超出则按 90MB 分卷
+          for f in *.tar.gz; do
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 95000000 ]; then
+              split -b 90M -d -a 2 "$f" "$f.part"
+              rm -f "$f"
+            fi
+          done
+          ls -l
+
+      - name: Upload GitHub artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: redis-full-dist
+          path: dist/*
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.v.outputs.ver }}-full
+          name: "Redis ${{ steps.v.outputs.ver }} (linux-x64, modules=${{ env.MODULES }})"
+          body: |
+            自建构建：Redis ${{ steps.v.outputs.ver }} for linux-x64
+            - 模块状态：**${{ env.MODULES }}**（yes = Search/JSON/TimeSeries/Bloom 已编入）
+            - 构建环境：ubuntu-22.04，glibc 2.35，BUILD_TLS=yes
+            - 模块清单见 `modules.txt`，校验见 `SHA256SUMS`
+            - Windows 使用方式：Docker Desktop 加载镜像或挂载本包到 redis 容器（见仓库 README）
+          files: dist/*
+
+      - name: Sync release to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$GITEE_TOKEN" ]; then echo "::warning::GITEE_TOKEN 未配置，跳过 Gitee 同步"; exit 0; fi
+          VER='${{ steps.v.outputs.ver }}'
+          TAG="${VER}-full"
+          DESC=$(printf 'Redis %s linux-x64 自建构建（modules=%s）。产物含二进制包、模块清单、SHA256SUMS。' "$VER" "$MODULES")
+          RESP=$(curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases" \
+            --data-urlencode "access_token=${GITEE_TOKEN}" \
+            --data-urlencode "tag_name=${TAG}" \
+            --data-urlencode "name=Redis ${VER} linux-x64 modules=${MODULES}" \
+            --data-urlencode "body=${DESC}" \
+            --data-urlencode "target_commitish=main")
+          echo "$RESP" | head -c 500
+          ID=$(printf '%s' "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true)
+          if [ -z "$ID" ]; then echo "::error::Gitee 创建发行版失败"; exit 1; fi
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            echo "upload $f"
+            curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" | head -c 300
+            echo
+          done
