@@ -48,9 +48,11 @@ jobs:
           docker run -d --rm --name probe "redis:${{ steps.v.outputs.ver }}"
           sleep 4
           docker exec probe redis-cli MODULE LIST | tee modules_raw.txt
-          for m in search json timeseries bf; do
-            grep -qi "name $m" modules_raw.txt || { echo "::error::模块 $m 缺失，这不是全功能镜像"; exit 1; }
+          # MODULE LIST 是多行格式，按 .so 文件名判定更稳
+          for m in redisearch.so rejson.so redistimeseries.so redisbloom.so; do
+            grep -qi "$m" modules_raw.txt || { echo "::error::模块 $m 缺失，这不是全功能镜像"; exit 1; }
           done
+          docker exec probe redis-cli FT._LIST || true
 
       - name: Extract binaries and modules
         run: |
@@ -113,7 +115,7 @@ jobs:
           files: dist/*
 
       - name: Sync release to Gitee
-        if: always()
+        if: success()
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
