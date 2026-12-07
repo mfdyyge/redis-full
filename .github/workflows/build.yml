@@ -10,7 +10,7 @@ on:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/build.yml"
+      - "README.md"
 
 permissions:
   contents: write
@@ -137,7 +137,8 @@ jobs:
           for f in dist/*; do
             [ -f "$f" ] || continue
             echo "upload $f"
-            curl -s -X POST "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" | head -c 200
+            curl -sS -f --max-time 900 --retry 3 -X POST \
+              "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}" | head -c 200 || echo "::warning::上传 $f 失败"
             echo
           done
